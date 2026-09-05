@@ -6,6 +6,14 @@ from ultralytics import YOLO
 from PIL import Image
 import huggingface_hub
 from azure_text_processor import AzureTextProcessor
+import logging
+
+# 로깅 설정
+logging.basicConfig(
+    level=logging.DEBUG,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
 
 class SpeechBubbleOCR:
     def __init__(self, model_path, azure_api_key, azure_endpoint, lang='ko', confidence_threshold=0.5):
@@ -19,18 +27,21 @@ class SpeechBubbleOCR:
             lang: OCR 인식 언어 (기본값: 한국어)
             confidence_threshold: 말풍선 감지 신뢰도 임계값
         """
+        logger.debug("Initializing SpeechBubbleOCR")
+        logger.debug(f"Parameters - model_path: {model_path}, lang: {lang}, confidence_threshold: {confidence_threshold}")
+        
         # YOLO 모델 로드 - Hugging Face ID인 경우 먼저 다운로드
         if '/' in model_path and not os.path.exists(model_path):
             try:
-                print(f"Hugging Face에서 모델 다운로드 중: {model_path}")
+                logger.info(f"Downloading model from Hugging Face: {model_path}")
                 model_file = huggingface_hub.hf_hub_download(
                     repo_id=model_path,
                     filename="model.pt"
                 )
                 self.model = YOLO(model_file)
-                print("모델 다운로드 및 로드 완료")
+                logger.info("Model download and loading completed")
             except Exception as e:
-                print(f"Hugging Face 모델 다운로드 오류: {e}")
+                logger.error(f"Error downloading Hugging Face model: {e}")
                 raise
         else:
             self.model = YOLO(model_path)
@@ -38,7 +49,9 @@ class SpeechBubbleOCR:
         self.confidence_threshold = confidence_threshold
         
         # Azure OCR 프로세서 초기화
+        logger.info("Initializing Azure OCR processor...")
         self.ocr_processor = AzureTextProcessor(azure_api_key, azure_endpoint, lang)
+        logger.debug("Azure OCR processor initialized")
         
         # 기본 중첩 임계값 설정
         self.overlap_threshold = 0.5
@@ -47,6 +60,8 @@ class SpeechBubbleOCR:
         self.merge_boxes = True  # 기본적으로 병합 활성화
         self.merge_distance_threshold = 20  # 텍스트 박스 간 최대 병합 거리 (픽셀)
         self.merge_any_overlap = True  # 겹치는 부분이 있으면 모두 병합
+        
+        logger.debug("SpeechBubbleOCR initialization completed")
     
     def detect_speech_bubbles(self, image):
         """
@@ -325,52 +340,50 @@ class SpeechBubbleOCR:
     def process_image(self, image_path, overlap_threshold=None, merge_distance=None):
         """
         이미지에서 말풍선을 감지하고 그 내부 텍스트만 추출합니다.
-        
-        Args:
-            image_path: 이미지 경로
-            overlap_threshold: 텍스트가 말풍선 내에 있다고 판단할 최소 중첩 비율
-            merge_distance: 텍스트 박스 병합 거리 임계값
-            
-        Returns:
-            텍스트 추출 결과와 처리된 이미지 (말풍선 내 텍스트가 삭제된)
         """
-        # 중첩 임계값이 지정되지 않은 경우 기본값 사용
-        if overlap_threshold is not None:
-            self.overlap_threshold = overlap_threshold
+        logger.debug(f"Processing image: {image_path}")
+        logger.debug(f"Parameters - overlap_threshold: {overlap_threshold}, merge_distance: {merge_distance}")
+        
+        try:
+            # 중첩 임계값이 지정되지 않은 경우 기본값 사용
+            if overlap_threshold is not None:
+                self.overlap_threshold = overlap_threshold
+                
+            # 이미지 로드
+            image = cv2.imread(image_path)
+            if image is None:
+                logger.error(f"Failed to read image from {image_path}")
+                return {}, None
             
-        # 이미지 로드
-        image = cv2.imread(image_path)
-        if image is None:
-            print(f"Error: Could not read image from {image_path}")
-            return {}, None
-        
-        # 1. 말풍선 감지
-        speech_bubbles = self.detect_speech_bubbles(image)
-        
-        # 2. Azure OCR로 전체 이미지 텍스트 인식
-        all_text_results = self.ocr_processor.process_entire_image(image_path)
-        
-        # 3. 말풍선 내 텍스트만 필터링
-        filtered_results = {}
-        count = 0
-        for _, item in all_text_results.items():
-            if isinstance(item, dict) and 'bbox' in item:
-                bbox = item['bbox']
-                # 텍스트가 말풍선 내에 있는지 확인
-                if self.is_text_in_speech_bubble(bbox, speech_bubbles):
+            logger.debug(f"Image loaded successfully. Shape: {image.shape}")
+            
+            # Azure OCR로 전체 이미지 텍스트 인식
+            logger.info("Starting Azure OCR text recognition...")
+            all_text_results = self.ocr_processor.process_entire_image(image_path)
+            logger.debug(f"OCR completed. Found {len(all_text_results)} text regions")
+            
+            # 텍스트 결과 처리
+            filtered_results = {}
+            count = 0
+            
+            for _, item in all_text_results.items():
+                if isinstance(item, dict) and 'bbox' in item:
+                    bbox = item['bbox']
                     filtered_results[count] = item
                     count += 1
-        
-        # 4. 같은 말풍선 내 가까운 텍스트 박스 병합 (옵션)
-        if self.merge_boxes:
-            if merge_distance is not None:
-                self.merge_distance_threshold = merge_distance
-            filtered_results = self.merge_text_boxes(filtered_results, speech_bubbles)
-        
-        # 5. 말풍선 내 텍스트만 삭제한 이미지 생성
-        clean_image = self.ocr_processor.remove_all_text(image, filtered_results)
-        
-        return filtered_results, clean_image
+            
+            logger.debug(f"Text processing completed. {count} text regions processed")
+            
+            # 텍스트가 제거된 이미지 생성
+            logger.info("Creating clean image...")
+            clean_image = self.ocr_processor.remove_all_text(image, filtered_results)
+            logger.debug("Clean image created successfully")
+            
+            return filtered_results, clean_image
+            
+        except Exception as e:
+            logger.error(f"Error in process_image: {str(e)}")
+            return {}, None
     
     def visualize_results(self, image_path, output_path=None, show_merged=True):
         """

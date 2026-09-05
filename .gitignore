@@ -28,3 +28,23 @@ output/
 # 에디터 설정
 .vscode/
 .idea/ 
+# 환경변수 / 시크릿 (절대 커밋 금지)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets.json
+
+# 배치/처리 결과물
+batch_output/
+temp/
+images/temp/
+
+# 모델 가중치 (용량 큼)
+models/
+*.pt
+*.pth
+
+# 압축 파일
+*.zip

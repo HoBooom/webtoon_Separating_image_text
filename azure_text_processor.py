@@ -144,7 +144,7 @@ class AzureTextProcessor:
             right_border = image[max(0, minr-margin):min(h, maxr+margin), right_minc:right_maxc]
             border_pixels.extend(right_border.reshape(-1, 3))
         
-        # 배경색 계산 (중간값 사용 - 더 견고함)
+        # 배경색 계산 (중간값 사용)
         if border_pixels:
             border_pixels = np.array(border_pixels)
             bg_color = np.median(border_pixels, axis=0).astype(np.uint8)

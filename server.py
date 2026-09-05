@@ -1,23 +1,57 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 import os
-import subprocess
 import json
 from supabase import create_client, Client
 from dotenv import load_dotenv
 import time
-from typing import Optional
+from typing import Optional, List
+import traceback
+import logging
+from batch_process import process_images_batch
+
+# 로깅 설정을 DEBUG 레벨로 변경
+logging.basicConfig(
+    level=logging.DEBUG,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# 환경 변수 로드 전 현재 디렉토리 확인
+current_dir = os.getcwd()
+logger.debug(f"Current working directory: {current_dir}")
+logger.debug(f"Looking for .env file in: {current_dir}")
+
+# .env 파일 존재 여부 확인
+env_file_path = os.path.join(current_dir, '.env')
+if os.path.exists(env_file_path):
+    logger.debug(f".env file found at: {env_file_path}")
+else:
+    logger.warning(f".env file not found at: {env_file_path}")
 
 # 환경 변수 로드
 load_dotenv()
+
+# Azure 환경 변수 확인
+azure_api_key = os.getenv('AZURE_API_KEY')
+azure_endpoint = os.getenv('AZURE_ENDPOINT')
+
+logger.debug(f"AZURE_API_KEY loaded: {'Yes' if azure_api_key else 'No'}")
+logger.debug(f"AZURE_ENDPOINT loaded: {'Yes' if azure_endpoint else 'No'}")
+if azure_api_key:
+    # API 키의 처음 4자리만 표시하여 보안 유지
+    logger.debug(f"AZURE_API_KEY first 4 chars: {azure_api_key[:4]}***")
+if azure_endpoint:
+    logger.debug(f"AZURE_ENDPOINT value: {azure_endpoint}")
 
 app = FastAPI()
 
 # CORS 설정
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],  # React 앱의 URL
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -43,68 +77,131 @@ class DeleteEpisodeRequest(BaseModel):
     episode_id: int
 
 @app.post("/process-images")
-async def process_images(request: ProcessRequest):
+async def process_images(
+    files: List[UploadFile] = File(...),
+    episode_title: str = Form(...),
+    series_id: str = Form(...),
+    episode_number: str = Form(...)
+):
     try:
-        # 입력 디렉토리 확인
-        if not os.path.exists(request.input_dir):
-            raise HTTPException(status_code=400, detail=f"입력 디렉토리를 찾을 수 없습니다: {request.input_dir}")
+        logger.info(f"Processing request - Episode: {episode_title}, Series: {series_id}, Number: {episode_number}")
+        
+        # 임시 디렉토리 생성
+        temp_dir = f"temp/{series_id}/{episode_number}"
+        os.makedirs(temp_dir, exist_ok=True)
+        logger.debug(f"Created temp directory: {temp_dir}")
 
-        # 현재 시간을 기반으로 한 출력 디렉토리 생성
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        output_dir = f"batch_output_{timestamp}"
-        os.makedirs(output_dir, exist_ok=True)
+        # 업로드된 파일들 저장
+        saved_files = []
+        for file in files:
+            # 파일 이름에서 특수문자 제거 및 안전한 파일명으로 변환
+            safe_filename = "".join(c for c in file.filename if c.isalnum() or c in ('-', '_', '.'))
+            file_location = os.path.join(temp_dir, safe_filename)
+            
+            try:
+                logger.debug(f"Saving file: {safe_filename}")
+                with open(file_location, "wb") as buffer:
+                    content = await file.read()
+                    buffer.write(content)
+                saved_files.append(file_location)
+                logger.debug(f"Successfully saved file: {file_location}")
+            except Exception as e:
+                logger.error(f"Error saving file {safe_filename}: {str(e)}")
+                logger.error(traceback.format_exc())
+                continue
 
-        # batch_process.py 실행
-        process = subprocess.run([
-            "python3", "batch_process.py",
-            "--input_dir", request.input_dir,
-            "--output_dir", output_dir,
-            "--api_key", os.getenv("AZURE_API_KEY"),
-            "--endpoint", os.getenv("AZURE_ENDPOINT"),
-            "--visualize"
-        ], capture_output=True, text=True)
+        if not saved_files:
+            logger.error("No files were successfully processed")
+            return JSONResponse(
+                status_code=400,
+                content={"error": "No files were successfully processed"}
+            )
 
-        if process.returncode != 0:
-            raise HTTPException(status_code=500, detail=f"AI 처리 실패: {process.stderr}")
+        # 환경 변수에서 API 키와 엔드포인트 가져오기
+        api_key = os.getenv('AZURE_API_KEY')
+        endpoint = os.getenv('AZURE_ENDPOINT')
 
-        # 처리된 이미지와 JSON 파일 찾기
-        clean_image = None
-        json_data = None
-        for file in os.listdir(output_dir):
-            if file.endswith("_clean.png"):
-                clean_image = os.path.join(output_dir, file)
-            elif file.endswith("_text.json"):
-                json_data = os.path.join(output_dir, file)
+        logger.debug(f"API Key exists: {bool(api_key)}, Endpoint exists: {bool(endpoint)}")
 
-        if not clean_image or not json_data:
-            raise HTTPException(status_code=500, detail="처리된 파일을 찾을 수 없습니다.")
+        if not api_key or not endpoint:
+            logger.error("Azure API credentials not configured")
+            return JSONResponse(
+                status_code=500,
+                content={"error": "Azure API credentials not configured"}
+            )
 
-        # Supabase Storage에 파일 업로드
-        with open(clean_image, "rb") as f:
-            clean_image_path = f"episodes/{request.series_id}/{request.episode_number}/clean_image.png"
-            supabase.storage.from_("webtoon-images").upload(clean_image_path, f)
+        # 배치 처리 함수 호출
+        try:
+            logger.info("Starting batch processing")
+            result = process_images_batch(
+                input_dir=temp_dir,
+                api_key=api_key,
+                endpoint=endpoint
+            )
+            logger.info("Batch processing completed successfully")
 
-        with open(json_data, "rb") as f:
-            json_data_path = f"episodes/{request.series_id}/{request.episode_number}/text_data.json"
-            supabase.storage.from_("webtoon-data").upload(json_data_path, f)
+            # Supabase Storage에 파일 업로드
+            try:
+                logger.info("Uploading processed files to Supabase")
+                
+                # 정리된 이미지 업로드
+                clean_image_path = result['clean_image_path']
+                storage_image_path = f"episodes/{series_id}/{episode_number}/clean_image.png"
+                
+                with open(clean_image_path, "rb") as f:
+                    supabase.storage.from_("webtoon-images").upload(
+                        storage_image_path,
+                        f
+                    )
+                logger.debug(f"Uploaded clean image to {storage_image_path}")
 
-        # 공개 URL 생성
-        clean_image_url = supabase.storage.from_("webtoon-images").get_public_url(clean_image_path)
-        json_data_url = supabase.storage.from_("webtoon-data").get_public_url(json_data_path)
+                # JSON 데이터 업로드
+                json_path = result['json_path']
+                storage_json_path = f"episodes/{series_id}/{episode_number}/text_data.json"
+                
+                with open(json_path, "rb") as f:
+                    supabase.storage.from_("webtoon-data").upload(
+                        storage_json_path,
+                        f
+                    )
+                logger.debug(f"Uploaded JSON data to {storage_json_path}")
 
-        # summary.json에서 처리 결과 읽기
-        with open(os.path.join(output_dir, "summary.json"), "r") as f:
-            summary = json.load(f)
+                # 공개 URL 생성
+                clean_image_url = supabase.storage.from_("webtoon-images").get_public_url(storage_image_path)
+                json_data_url = supabase.storage.from_("webtoon-data").get_public_url(storage_json_path)
 
-        return {
-            "clean_image_url": clean_image_url,
-            "json_data_url": json_data_url,
-            "total_texts": summary["total_texts_extracted"],
-            "processing_time": summary["processing_time_seconds"]
-        }
+                logger.info("File uploads completed successfully")
+                
+                return {
+                    "clean_image_url": clean_image_url,
+                    "json_data_url": json_data_url,
+                    "total_texts": result['total_texts'],
+                    "processing_time": result['processing_time']
+                }
+
+            except Exception as e:
+                logger.error(f"Supabase upload error: {str(e)}")
+                logger.error(traceback.format_exc())
+                return JSONResponse(
+                    status_code=500,
+                    content={"error": f"Failed to upload files to Supabase: {str(e)}"}
+                )
+
+        except Exception as e:
+            logger.error(f"Image processing error: {str(e)}")
+            logger.error(traceback.format_exc())
+            return JSONResponse(
+                status_code=500,
+                content={"error": f"Image processing error: {str(e)}"}
+            )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Server error: {str(e)}")
+        logger.error(traceback.format_exc())
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"Server error: {str(e)}"}
+        )
 
 def format_error_message(error):
     """에러 메시지를 문자열로 변환"""
@@ -211,4 +308,4 @@ async def delete_episode(episode_id: int, series_id: int):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=5001) 
+    uvicorn.run(app, host="0.0.0.0", port=5001, log_level="debug") 
