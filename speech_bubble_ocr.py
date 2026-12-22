@@ -357,22 +357,31 @@ class SpeechBubbleOCR:
             
             logger.debug(f"Image loaded successfully. Shape: {image.shape}")
             
-            # Azure OCR로 전체 이미지 텍스트 인식
+            # 1. 말풍선 감지
+            speech_bubbles = self.detect_speech_bubbles(image)
+            logger.debug(f"Detected {len(speech_bubbles)} speech bubbles")
+            
+            # 2. Azure OCR로 전체 이미지 텍스트 인식
             logger.info("Starting Azure OCR text recognition...")
             all_text_results = self.ocr_processor.process_entire_image(image_path)
             logger.debug(f"OCR completed. Found {len(all_text_results)} text regions")
             
-            # 텍스트 결과 처리
+            # 3. 말풍선 내 텍스트만 필터링 (말풍선 밖 효과음·배경 글자는 원화 보존을 위해 제외)
             filtered_results = {}
             count = 0
-            
             for _, item in all_text_results.items():
                 if isinstance(item, dict) and 'bbox' in item:
-                    bbox = item['bbox']
-                    filtered_results[count] = item
-                    count += 1
+                    if self.is_text_in_speech_bubble(item['bbox'], speech_bubbles):
+                        filtered_results[count] = item
+                        count += 1
             
-            logger.debug(f"Text processing completed. {count} text regions processed")
+            # 4. 같은 말풍선 내 가까운 텍스트 박스 병합 (옵션)
+            if self.merge_boxes:
+                if merge_distance is not None:
+                    self.merge_distance_threshold = merge_distance
+                filtered_results = self.merge_text_boxes(filtered_results, speech_bubbles)
+            
+            logger.debug(f"Text processing completed. {len(filtered_results)} text regions kept")
             
             # 텍스트가 제거된 이미지 생성
             logger.info("Creating clean image...")
